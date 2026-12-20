@@ -1,5 +1,6 @@
 # api.py
 import os
+import sys
 import shutil
 import zipfile
 import subprocess
@@ -23,6 +24,7 @@ load_dotenv()
 # Import database and chat service
 from database import pool, fetch_all, fetch_one, get_connection
 from chat_service import ChatService
+from transfer import stream_import
 
 # Initialize chat service
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
@@ -310,22 +312,21 @@ async def upload_export(file: UploadFile = File(...), user_id: int = Depends(get
                     detail="Could not find export.xml in apple_health_export folder"
                 )
         
-        # Run transfer.py to import data
-        result = subprocess.run([
-            "python3", "transfer.py",
-            "--xml", str(export_xml),
-            "--user-id", str(user_id),
-            "--host", os.getenv("DB_HOST", "192.168.122.11"),
-            "--port", os.getenv("DB_PORT", "3306"),
-            "--db", os.getenv("DB_NAME", "apple_health"),
-            "--db-user", os.getenv("DB_USER", "havok"),
-            "--db-pass", os.getenv("DB_PASS", "maria"),
-        ], capture_output=True, text=True)
+        # Run stream_import directly
+        db_cfg = {
+            "host": os.getenv("DB_HOST", "192.168.122.11"),
+            "port": int(os.getenv("DB_PORT", "3306")),
+            "database": os.getenv("DB_NAME", "apple_health"),
+            "user": os.getenv("DB_USER", "havok"),
+            "password": os.getenv("DB_PASS", "maria"),
+        }
         
-        if result.returncode != 0:
+        try:
+            stream_import(str(export_xml), db_cfg, user_id)
+        except Exception as err:
             raise HTTPException(
                 status_code=500,
-                detail=f"Import failed: {result.stderr}"
+                detail=f"Import failed: {str(err)}"
             )
         
         # Cleanup
@@ -335,7 +336,7 @@ async def upload_export(file: UploadFile = File(...), user_id: int = Depends(get
         return {
             "success": True,
             "message": "Health data imported successfully",
-            "output": result.stdout
+            "output": "Import completed directly via module."
         }
         
     except zipfile.BadZipFile:

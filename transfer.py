@@ -38,11 +38,17 @@ def to_decimal(val):
 def ensure_indexes(cnx):
     cur = cnx.cursor()
     # Unique index to support the ON DUPLICATE KEY UPDATE used by your trigger
-    cur.execute("""
-        CREATE UNIQUE INDEX IF NOT EXISTS uq_health_sample
-        ON health_sample (user_id, sample_type, start_time, end_time)
-    """)
-    cur.close()
+    try:
+        cur.execute("""
+            CREATE UNIQUE INDEX uq_health_sample
+            ON health_sample (user_id, sample_type, start_time, end_time)
+        """)
+    except mysql.connector.Error as err:
+        # Ignore if index already exists
+        if err.errno != errorcode.ER_DUP_KEYNAME:
+            raise
+    finally:
+        cur.close()
     cnx.commit()
 
 def insert_health_record(cur, user_id, attrib):
