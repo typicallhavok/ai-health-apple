@@ -3,7 +3,16 @@ let mode = 'login';
 function setMode(next) {
   mode = next;
   const signIn = mode === 'login';
-  $$('.tabs button').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
+  const problems = { consent: 'Please tick the box to agree to the Terms to create your account.',
+  google: 'Google sign-in did not work. Please try again.' };
+const queryError = new URLSearchParams(location.search).get('error');
+if (queryError in problems) $('#error').textContent = problems[queryError];
+if ($('#google')) $('#google').addEventListener('click', (e) => {
+  e.preventDefault();
+  location.href = '/auth/google' + ($('#consent').checked ? '?consent=1' : '');
+});
+
+$$('.tabs button').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
   $$('[data-only="register"]').forEach((el) => { el.hidden = signIn; });
   $('#heading').textContent = signIn ? 'Welcome back' : 'Create your account';
   $('#submit').textContent = signIn ? 'Sign in' : 'Create account';
@@ -20,6 +29,8 @@ $('#form').addEventListener('submit', async (event) => {
   const body = { username: $('#username').value.trim(), password: $('#password').value };
   if (mode === 'register') {
     body.name = $('#name').value.trim() || body.username;
+    if (!$('#consent').checked) { error.textContent = problems.consent; return; }
+    body.consent = true;
     if (body.password.length < 8) { error.textContent = 'Use at least 8 characters for your password.'; return; }
   }
   button.disabled = true;

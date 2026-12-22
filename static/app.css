@@ -220,3 +220,10 @@ footer .container { display: flex; justify-content: space-between; gap: 1rem; fl
 }
 @media (max-width: 560px) { .container { width: calc(100% - 32px); } .nav a { padding: .4rem .6rem; } }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
+
+.btn-google { gap: .65rem; }
+.consent { display: flex; gap: .6rem; align-items: flex-start; font-size: .85rem; line-height: 1.45; margin: .25rem 0 .5rem; cursor: pointer; }
+.consent input { width: auto; margin-top: .2rem; flex: none; }
+.legal { max-width: 720px; margin: 0 auto; padding: 3rem 1.25rem 5rem; }
+.legal h2 { margin-top: 2rem; font-size: 1.2rem; }
+.legal li { margin: .3rem 0; }

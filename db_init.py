@@ -18,6 +18,18 @@ CREATE TABLE IF NOT EXISTS ai_usage (
     KEY idx_usage_user (user_id, created_at),
     KEY idx_usage_time (created_at)
 )"""
+EXPORT_TABLE = """
+CREATE TABLE IF NOT EXISTS export_hash (
+    sha256 CHAR(64) PRIMARY KEY,
+    user_id INT NOT NULL,
+    KEY idx_export_user (user_id)
+)"""
+
+# columns added after v1; applied to databases created before them (duplicate column/key errors are fine)
+USER_COLUMNS = ["ALTER TABLE user ADD COLUMN email VARCHAR(255) NULL",
+                "ALTER TABLE user ADD COLUMN google_id VARCHAR(64) NULL",
+                "ALTER TABLE user ADD COLUMN consented_at DATETIME NULL",
+                "ALTER TABLE user ADD UNIQUE KEY uq_user_google (google_id)"]
 
 
 def init():
@@ -25,6 +37,13 @@ def init():
     try:
         cur = cnx.cursor()
         cur.execute(USAGE_TABLE)
+        cur.execute(EXPORT_TABLE)
+        for ddl in USER_COLUMNS:
+            try:
+                cur.execute(ddl)
+            except mysql.connector.Error as err:
+                if err.errno not in (1060, 1061):  # 1060 duplicate column, 1061 duplicate key
+                    raise
         # queries.sql stays the single source of truth for routines: run each DELIMITER // block
         sql = Path(__file__).with_name("queries.sql").read_text(encoding="utf-8").replace("\r\n", "\n")
         for block in re.findall(r"DELIMITER //\n(.*?)\nDELIMITER ;", sql, re.S):

@@ -1,0 +1,9 @@
+.git
+.venv
+.env
+export*
+uploads
+__pycache__
+*.md
+bench.py
+test_*.py

@@ -1,0 +1,43 @@
+# docker compose up -d --build
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DB_HOST: db
+      DB_PORT: "3306"
+      DB_NAME: apple_health
+      DB_USER: vital
+      DB_PASS: ${DB_PASS:?set DB_PASS in .env}
+      COOKIE_SECURE: "1"
+      TRUST_PROXY: "1"
+    ports: ["127.0.0.1:8000:8000"]   # only the tunnel (below) can reach the app
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: mariadb:11
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASS:?set DB_ROOT_PASS in .env}
+      MARIADB_DATABASE: apple_health
+      MARIADB_USER: vital
+      MARIADB_PASSWORD: ${DB_PASS}
+    volumes:
+      - db:/var/lib/mysql
+      - ./queries.sql:/docker-entrypoint-initdb.d/schema.sql:ro  # runs on first start only
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      retries: 20
+
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    network_mode: host   # so the tunnel route can point at localhost:8000
+    command: tunnel --no-autoupdate run --token ${CF_TUNNEL_TOKEN:?set CF_TUNNEL_TOKEN in .env}
+
+volumes:
+  db:

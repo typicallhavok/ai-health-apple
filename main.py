@@ -1,4 +1,5 @@
 """Vital-ai: FastAPI serves the pages (Jinja templates), the JSON API and the static files."""
+import hashlib
 import logging
 import os
 import secrets
@@ -6,7 +7,10 @@ import threading
 import zipfile
 from contextlib import asynccontextmanager
 from typing import Optional
+from urllib.parse import urlencode
 
+import httpx
+import mysql.connector
 import uvicorn
 from dotenv import load_dotenv
 
@@ -33,7 +37,11 @@ MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "1024"))
 MAX_XML_GB = 6
 TRUST_PROXY = os.getenv("TRUST_PROXY") == "1"  # read the client IP from X-Forwarded-For (only behind a proxy)
 
+GOOGLE_ID, GOOGLE_SECRET = os.getenv("GOOGLE_CLIENT_ID", ""), os.getenv("GOOGLE_CLIENT_SECRET", "")
+PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")  # e.g. https://vital-ai.amogh.xyz (needed behind a tunnel)
+
 login_failures = Throttle(10, 600)
+oauth_hits = Throttle(30, 600)
 signups = Throttle(5, 3600)
 uploads = Throttle(3, 3600)
 importing, importing_lock = set(), threading.Lock()
@@ -118,16 +126,19 @@ class Register(BaseModel):
     username: str = Field(min_length=3, max_length=40, pattern=r"^[A-Za-z0-9_.-]+$")
     name: str = Field(min_length=1, max_length=100)
     password: str = Field(min_length=8, max_length=128)
+    consent: bool = False
 
 
 @app.post("/api/register")
 def register(body: Register, request: Request):
+    if not body.consent:
+        raise HTTPException(400, "Please agree to the Terms and Privacy Policy to create an account")
     if not signups.hit(client_ip(request)):
         raise HTTPException(429, "Too many sign-ups from your network. Try again later.")
     if body.username.lower() == ADMIN_USERNAME.lower() or fetch_one(
             "SELECT 1 AS x FROM user WHERE username = %s", (body.username,)):
         raise HTTPException(400, "That username is taken")
-    user_id, _ = execute("INSERT INTO user (username, name, password) VALUES (%s, %s, %s)",
+    user_id, _ = execute("INSERT INTO user (username, name, password, consented_at) VALUES (%s, %s, %s, NOW())",
                          (body.username, body.name, hash_password(body.password)))
     log_in(request, user_id, body.username)
     return {"next": "/upload"}
@@ -148,6 +159,56 @@ def login(body: Login, request: Request):
     return {"next": landing_for(row["user_id"])}
 
 
+def google_redirect_uri(request: Request) -> str:
+    return (PUBLIC_URL or str(request.base_url).rstrip("/")) + "/auth/google/callback"
+
+
+@app.get("/auth/google")
+def google_start(request: Request, consent: int = 0):
+    if not GOOGLE_ID or not oauth_hits.hit(client_ip(request)):
+        raise HTTPException(404, "Not available")
+    state = secrets.token_urlsafe(24)
+    request.session.update(oauth_state=state, oauth_consent=bool(consent))
+    query = urlencode({"client_id": GOOGLE_ID, "redirect_uri": google_redirect_uri(request), "response_type": "code",
+                       "scope": "openid email profile", "state": state, "prompt": "select_account"})
+    return RedirectResponse("https://accounts.google.com/o/oauth2/v2/auth?" + query, status_code=303)
+
+
+@app.get("/auth/google/callback")
+def google_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    expected = request.session.pop("oauth_state", None)
+    consent = request.session.pop("oauth_consent", False)
+    if error or not code or not expected or not secrets.compare_digest(state, expected):
+        return RedirectResponse("/login?error=google", status_code=303)
+    try:
+        with httpx.Client(timeout=10) as http:
+            token = http.post("https://oauth2.googleapis.com/token", data={
+                "code": code, "client_id": GOOGLE_ID, "client_secret": GOOGLE_SECRET,
+                "redirect_uri": google_redirect_uri(request), "grant_type": "authorization_code"})
+            token.raise_for_status()
+            info = http.get("https://openidconnect.googleapis.com/v1/userinfo",
+                            headers={"Authorization": "Bearer " + token.json()["access_token"]})
+            info.raise_for_status()
+            info = info.json()
+    except (httpx.HTTPError, KeyError, ValueError):
+        log.exception("Google sign-in failed")
+        return RedirectResponse("/login?error=google", status_code=303)
+    sub, email = info.get("sub"), (info.get("email") or "").lower()
+    if not sub or not email or not info.get("email_verified"):
+        return RedirectResponse("/login?error=google", status_code=303)
+    row = fetch_one("SELECT user_id, username FROM user WHERE google_id = %s", (sub,))
+    if not row:
+        if not consent:
+            return RedirectResponse("/login?error=consent", status_code=303)
+        # usernames from the password form can't contain "@", so an email never collides with one
+        user_id, _ = execute("INSERT INTO user (username, name, password, email, google_id, consented_at) "
+                             "VALUES (%s, %s, 'disabled', %s, %s, NOW())",
+                             (email, (info.get("name") or email.split("@")[0])[:100], email, sub))
+        row = {"user_id": user_id, "username": email}
+    log_in(request, row["user_id"], row["username"])
+    return RedirectResponse(landing_for(row["user_id"]), status_code=303)
+
+
 @app.post("/api/logout")
 def logout(request: Request):
     request.session.clear()
@@ -164,6 +225,21 @@ def me(user: dict = Depends(current_user)):
             "quota": chat_service.quota(user["id"], user["admin"])}
 
 
+@app.delete("/api/data")
+def delete_data(user: dict = Depends(current_user)):
+    """Remove only the health data (and free its export file for upload elsewhere)."""
+    cnx = get_connection()
+    try:
+        cur = cnx.cursor()
+        delete_health_data(cur, user["id"])
+        cur.execute("DELETE FROM export_hash WHERE user_id = %s", (user["id"],))
+        cnx.commit()
+    finally:
+        cnx.close()
+    metrics.forget(user["id"])
+    return {"ok": True}
+
+
 @app.delete("/api/user/delete")
 def delete_account(request: Request, user: dict = Depends(current_user)):
     if user["admin"]:
@@ -172,6 +248,7 @@ def delete_account(request: Request, user: dict = Depends(current_user)):
     try:
         cur = cnx.cursor()
         delete_health_data(cur, user["id"])
+        cur.execute("DELETE FROM export_hash WHERE user_id = %s", (user["id"],))
         cur.execute("DELETE FROM chats WHERE user_id = %s", (user["id"],))  # messages cascade
         cur.execute("DELETE FROM user WHERE user_id = %s", (user["id"],))
         cnx.commit()
@@ -183,6 +260,18 @@ def delete_account(request: Request, user: dict = Depends(current_user)):
 
 
 # ---------------------------------------------------------------- upload
+
+def claim_export(uid: int, digest: str):
+    """Reserve this exact export for one account, so the same file can't be on two accounts."""
+    try:
+        execute("INSERT INTO export_hash (sha256, user_id) VALUES (%s, %s)", (digest, uid))
+    except mysql.connector.IntegrityError:
+        owner = fetch_one("SELECT user_id FROM export_hash WHERE sha256 = %s", (digest,))
+        if owner and owner["user_id"] == uid:
+            raise HTTPException(409, "You've already imported this exact export. Export again from your iPhone for newer data.")
+        raise HTTPException(409, "This export has already been uploaded to another account. If that account is yours, "
+                                 "sign in to it, choose \u201cDelete health data\u201d, then upload it here.")
+
 
 @app.post("/api/upload")
 def upload(file: UploadFile = File(...), user: dict = Depends(current_user)):
@@ -196,6 +285,7 @@ def upload(file: UploadFile = File(...), user: dict = Depends(current_user)):
         if uid in importing:
             raise HTTPException(409, "An import is already running for your account")
         importing.add(uid)
+    claimed = False
     try:
         with zipfile.ZipFile(file.file) as archive:
             names = set(archive.namelist())
@@ -205,7 +295,14 @@ def upload(file: UploadFile = File(...), user: dict = Depends(current_user)):
             if archive.getinfo(name).file_size > MAX_XML_GB * 2**30:
                 raise HTTPException(400, "export.xml is too large")
             with archive.open(name) as xml:
+                digest = hashlib.file_digest(xml, "sha256").hexdigest()
+            claim_export(uid, digest)
+            claimed = True
+            with archive.open(name) as xml:
                 count = stream_import(xml, DB_CONFIG, uid)
+            # a newer export replaces the old one, so the old file's hash is free again
+            execute("DELETE FROM export_hash WHERE user_id = %s AND sha256 <> %s", (uid, digest))
+            claimed = False
     except zipfile.BadZipFile:
         raise HTTPException(400, "That file isn't a valid zip")
     except ValueError as err:
@@ -216,6 +313,8 @@ def upload(file: UploadFile = File(...), user: dict = Depends(current_user)):
         log.exception("Import failed for user %s", uid)
         raise HTTPException(500, "Import failed. Your previous data is unchanged.")
     finally:
+        if claimed:  # import failed: release the file so the user can retry
+            execute("DELETE FROM export_hash WHERE sha256 = %s AND user_id = %s", (digest, uid))
         with importing_lock:
             importing.discard(uid)
     metrics.forget(uid)
@@ -327,7 +426,8 @@ def page(request: Request, name: str, protected: bool = True):
     user = session_user(request)
     if protected and not user:
         return RedirectResponse("/login", status_code=303)
-    return templates.TemplateResponse(request, name, {"user": user, "active": name.split(".")[0]})
+    return templates.TemplateResponse(request, name, {"user": user, "active": name.split(".")[0],
+                                                      "google": bool(GOOGLE_ID), "contact": os.getenv("CONTACT_EMAIL", "")})
 
 
 @app.get("/")
@@ -341,6 +441,11 @@ def login_page(request: Request):
     if user:
         return RedirectResponse(landing_for(user["id"]), status_code=303)
     return page(request, "auth.html", protected=False)
+
+
+@app.get("/terms")
+def terms_page(request: Request):
+    return page(request, "terms.html", protected=False)
 
 
 @app.get("/upload")

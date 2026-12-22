@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Terms &amp; Privacy · Vital-ai{% endblock %}
+{% block nav %}{% endblock %}
+{% block content %}
+<main class="legal">
+  <a class="brand" href="/">{% include "_logo.html" %} Vital-ai</a>
+  <h1 style="margin-top:1.5rem">Terms &amp; Privacy</h1>
+  <p class="muted">Short version: you give us your health export so the app can answer your questions about it. We use it for nothing else.</p>
+
+  <h2>What we collect</h2>
+  <ul>
+    <li><b>Account details:</b> your name, and either your username or the email Google shares when you use "Continue with Google". We never see your Google password.</li>
+    <li><b>Health data:</b> what is in the Apple Health export you upload (heart rate, steps, sleep, workouts, activity rings and similar records).</li>
+    <li><b>Chats:</b> your questions and the answers, so your conversations are still there next time.</li>
+    <li><b>Usage counts:</b> how many questions you've asked, to apply the daily limit.</li>
+  </ul>
+
+  <h2>What we use it for</h2>
+  <p>Only to show you your own data and answer your questions about it. We don't sell it, share it for advertising, build profiles, or use it to train AI models. Other users never see your data.</p>
+
+  <h2>AI providers</h2>
+  <p>To answer a question, the relevant numbers from your data and your question are sent to an AI provider (Groq or Google Gemini). They process it under their own terms. We send only what's needed for that question, never your whole export. Please don't type anything into the chat you wouldn't want processed this way.</p>
+
+  <h2>Keeping and deleting it</h2>
+  <p>Your data stays until you delete it. "Delete my account" on the upload page removes your account, health data and chats immediately. Uploading a newer export replaces your previous data.</p>
+
+  <h2>Security</h2>
+  <p>Passwords are salted and hashed, each account can only read its own data, uploads need a login, and sign-in and uploads are rate limited. No system is perfectly secure, so upload only if you're comfortable with that.</p>
+
+  <h2>Not medical advice</h2>
+  <p>Vital-ai shows patterns in your data. It does not diagnose, treat or replace a doctor. For anything health-related that worries you, talk to a clinician.</p>
+
+  <h2>Using the service</h2>
+  <p>It's a free project provided as is, with daily limits, and it may change or go offline. Use it only for your own data and don't try to abuse or break it. We may remove accounts that do.</p>
+
+  {% if contact %}<h2>Contact</h2><p>Questions or want something deleted? <a href="mailto:{{ contact }}">{{ contact }}</a></p>{% endif %}
+  <p class="muted" style="margin-top:2rem"><a href="/login">← Back to sign in</a></p>
+</main>
+{% endblock %}

@@ -19,3 +19,5 @@ curl.txt
 
 # screenshots for project_report
 image*.png
+
+*.json

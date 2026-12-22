@@ -61,6 +61,11 @@ function send(file) {
   xhr.send(form);
 }
 
+$('#deleteData').addEventListener('click', async () => {
+  if (!confirm('Delete your health data? Your account stays. This cannot be undone.')) return;
+  try { await api('/api/data', { method: 'DELETE' }); toast('Health data deleted'); location.reload(); } catch (err) { toast(err.message); }
+});
+
 $('#deleteAccount').addEventListener('click', async () => {
   if (!confirm('Delete your account, health data and chats? This cannot be undone.')) return;
   try { await api('/api/user/delete', { method: 'DELETE' }); location.href = '/'; } catch (err) { toast(err.message); }
