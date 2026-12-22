@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}Your data · Vital-ai{% endblock %}
+{% block content %}
+<main class="page">
+  <div class="container" style="max-width:760px">
+    <div class="page-head">
+      <h1 style="font-size:2.4rem">Bring in your Apple Health data</h1>
+      <p>Upload the export from your iPhone. It includes everything your Apple Watch has recorded.</p>
+    </div>
+
+    <div class="card soft" id="current" hidden>
+      <div class="row between">
+        <div><h3>Your data is loaded</h3><p class="muted" id="currentText"></p></div>
+        <div class="row"><a class="btn btn-primary" href="/chat">Open chat</a><a class="btn" href="/dashboard">Dashboard</a></div>
+      </div>
+      <p class="muted small" style="margin-top:.75rem">Uploading a new export replaces this data.</p>
+    </div>
+
+    <div id="uploader" class="stack" style="margin-top:1.5rem">
+      <div class="drop" id="drop" tabindex="0" role="button" aria-label="Choose your Apple Health export zip">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4m0 0 4 4m-4-4L8 8"/><path d="M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
+        <strong>Drop export.zip here</strong>
+        <span class="muted">or click to choose the file</span>
+        <input type="file" id="file" accept=".zip,application/zip" hidden>
+      </div>
+      <div id="progressWrap" hidden>
+        <div class="row between"><span id="status">Uploading…</span><span class="muted small" id="fileName"></span></div>
+        <div class="progress" id="progress"><i></i></div>
+      </div>
+      <p class="error" id="error" role="alert"></p>
+      <div class="row between">
+        <button class="btn" id="howto" type="button">How do I get this file?</button>
+        <span class="muted small">Large exports take a few seconds to import.</span>
+      </div>
+    </div>
+
+    <div class="card" id="done" hidden style="margin-top:1.5rem">
+      <h3>All set</h3>
+      <p class="muted" id="doneText"></p>
+      <div class="row" style="margin-top:1rem"><a class="btn btn-primary" href="/chat">Start chatting</a><a class="btn" href="/dashboard">See dashboard</a></div>
+    </div>
+
+    <div class="card" style="margin-top:3rem">
+      <h3>Delete everything</h3>
+      <p class="muted">Removes your account, your health data and your chats. This can't be undone.</p>
+      <button class="btn btn-danger" id="deleteAccount" style="margin-top:1rem">Delete my account</button>
+    </div>
+  </div>
+</main>
+
+<dialog id="howtoDialog">
+  <h2 style="font-size:1.5rem">Export from your iPhone</h2>
+  <p class="muted" style="margin-top:.5rem">If you wear an Apple Watch, its data syncs to the Health app on your iPhone automatically, so one export covers both.</p>
+  <ol class="steps">
+    <li>Open the <strong>Health</strong> app on your iPhone.</li>
+    <li>Tap your <strong>profile picture</strong> in the top right.</li>
+    <li>Scroll down and tap <strong>Export All Health Data</strong>, then <strong>Export</strong>.</li>
+    <li>Wait a few minutes while it prepares <code>export.zip</code> (large histories take longer).</li>
+    <li>Send it to your computer with <strong>AirDrop</strong>, Files or email, and upload it here as is. Don't unzip it.</li>
+  </ol>
+  <p class="muted small">Tip: open the Watch app and check your Watch is paired and recently synced, so the newest readings are included.</p>
+  <div class="row" style="justify-content:flex-end;margin-top:1.25rem"><button class="btn btn-primary" id="closeHowto">Got it</button></div>
+</dialog>
+{% endblock %}
+{% block scripts %}<script src="/static/js/upload.js"></script>{% endblock %}

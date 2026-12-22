@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Vital-ai{% endblock %}</title>
+  <meta name="description" content="Upload your Apple Health export and ask questions. Get insights, trends and suggestions from your own data.">
+  <meta name="theme-color" content="#ffffff">
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+{% block nav %}
+<header class="topbar">
+  <div class="container">
+    <a class="brand" href="/">{% include "_logo.html" %} Vital-ai</a>
+    <nav class="nav" aria-label="Main">
+      <a href="/chat" class="{{ 'active' if active == 'chat' }}">Chat</a>
+      <a href="/dashboard" class="{{ 'active' if active == 'dashboard' }}">Dashboard</a>
+      <a href="/upload" class="{{ 'active' if active == 'upload' }}">Your data</a>
+    </nav>
+    <span class="spacer"></span>
+    <span class="who">{{ user.username }}</span>
+    <button class="btn btn-quiet" data-logout>Log out</button>
+  </div>
+</header>
+{% endblock %}
+{% block content %}{% endblock %}
+<script src="/static/vendor/chart.min.js"></script>
+<script src="/static/js/common.js"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

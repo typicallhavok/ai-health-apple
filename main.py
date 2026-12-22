@@ -1,678 +1,367 @@
-# api.py
+"""Vital-ai: FastAPI serves the pages (Jinja templates), the JSON API and the static files."""
+import logging
 import os
-import sys
-import shutil
+import secrets
+import threading
 import zipfile
-import subprocess
-import json
-from pathlib import Path
-from datetime import datetime, timezone, timedelta
-from typing import Optional, List, Any, Dict
-from datetime import datetime, date
-from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form, Depends, status
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from pydantic import BaseModel
+from contextlib import asynccontextmanager
+from typing import Optional
+
 import uvicorn
-import hashlib
 from dotenv import load_dotenv
 
-# Load environment variables
 load_dotenv()
 
-# Import database and chat service
-from database import pool, fetch_all, fetch_one, get_connection
-from chat_service import ChatService
-from transfer import stream_import
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, Field
+from starlette.middleware.sessions import SessionMiddleware
 
-# Initialize chat service
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-if not GEMINI_API_KEY:
-    print("Warning: GEMINI_API_KEY not found in environment variables")
-    chat_service = None
-else:
-    chat_service = ChatService(GEMINI_API_KEY)
+import agent
+import chat_service
+import db_init
+import metrics
+from database import DB_CONFIG, execute, fetch_one, get_connection
+from security import Throttle, check_password, hash_password, is_legacy_hash
+from transfer import delete_health_data, stream_import
 
-# Helpers
-def as_sql_ts(dt: datetime) -> str:
-    """
-    Normalize incoming datetimes to UTC and return 'YYYY-MM-DD HH:MM:SS' for DATETIME columns.
-    """
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
-    return dt.strftime("%Y-%m-%d %H:%M:%S")
+log = logging.getLogger("vital")
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "")
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "1024"))
+MAX_XML_GB = 6
+TRUST_PROXY = os.getenv("TRUST_PROXY") == "1"  # read the client IP from X-Forwarded-For (only behind a proxy)
 
-# Pydantic response models
-class HRVDaily(BaseModel):
-    day: date
-    avg_sdnn_ms: Optional[float]
-
-class HRDaily(BaseModel):
-    day: date
-    avg_bpm: Optional[float]
-    min_bpm: Optional[float]
-    max_bpm: Optional[float]
-    unit: Optional[str]
-
-class ActivitySummaryOut(BaseModel):
-    date: date
-    active_energy_burned: Optional[float]
-    move_time: Optional[int]
-    exercise_time: Optional[int]
-    stand_hours: Optional[int]
-
-class WorkoutOut(BaseModel):
-    workout_id: int
-    activity_type: str
-    duration: Optional[float]
-    duration_unit: Optional[str]
-    total_distance: Optional[float]
-    total_distance_unit: Optional[str]
-    total_energy_burned: Optional[float]
-    total_energy_burned_unit: Optional[str]
-    start_date: datetime
-    end_date: datetime
-    source_name: Optional[str]
+login_failures = Throttle(10, 600)
+signups = Throttle(5, 3600)
+uploads = Throttle(3, 3600)
+importing, importing_lock = set(), threading.Lock()
 
 
-class MotionContextCount(BaseModel):
-    motion_context: str
-    count: int
-
-class DateRange(BaseModel):
-    start: datetime
-    end: datetime
-
-class OverviewOut(BaseModel):
-    window_start: str
-    window_end: str
-    latest_hrv_ms: Optional[float]
-    avg_hrv_7d_ms: Optional[float]
-    latest_hr_avg_bpm: Optional[float]
-    hr_min_bpm: Optional[float]
-    hr_max_bpm: Optional[float]
-
-class DailySnapshotOut(BaseModel):
-    day: date
-    snapshot: Dict[str, Any]
-
-class ChatCreate(BaseModel):
-    chat_name: Optional[str] = "Health Chat"
-
-class ChatMessage(BaseModel):
-    message: str
-    use_health_data: bool = False
-    insight_type: str = "raw_data"  # raw_data, trend_summary, consistency_score, correlations, comprehensive
-
-class ChatRename(BaseModel):
-    new_name: str
-
-# FastAPI app
-app = FastAPI(title="Health API", version="1.0.0")
-
-# CORS middleware to allow frontend to connect
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # In production, specify your frontend domain
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Security
-security = HTTPBasic()
-
-# Upload directory
-UPLOAD_DIR = Path("uploads")
-UPLOAD_DIR.mkdir(exist_ok=True)
-
-# Helper functions for auth
-def hash_password(password: str) -> str:
-    return hashlib.sha256(password.encode()).hexdigest()
-
-def verify_user(username: str, password: str) -> Optional[int]:
-    """Verify user credentials and return user_id if valid"""
-    cnx = get_connection()
+@asynccontextmanager
+async def lifespan(app):
     try:
-        cur = cnx.cursor(dictionary=True)
-        cur.execute(
-            "SELECT user_id, password FROM user WHERE username = %s",
-            (username,)
-        )
-        result = cur.fetchone()
-        cur.close()
-        
-        if result and result['password'] == hash_password(password):
-            return result['user_id']
+        db_init.init()
+        name, password = ADMIN_USERNAME, os.getenv("ADMIN_PASSWORD")
+        if name and password and not fetch_one("SELECT 1 AS x FROM user WHERE username = %s", (name,)):
+            execute("INSERT INTO user (username, name, password) VALUES (%s, %s, %s)",
+                    (name, "Admin", hash_password(password)))
+    except Exception:
+        log.exception("Startup database setup failed")
+    yield
+
+
+app = FastAPI(title="Vital-ai", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+secret = os.getenv("SESSION_SECRET")
+if not secret:
+    secret = secrets.token_hex(32)
+    log.warning("SESSION_SECRET is not set: everyone is logged out whenever the server restarts")
+app.add_middleware(SessionMiddleware, secret_key=secret, max_age=7 * 86400, same_site="lax",
+                   https_only=os.getenv("COOKIE_SECURE") == "1")
+app.mount("/static", StaticFiles(directory="static"), name="static")
+templates = Jinja2Templates(directory="templates")
+
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+       "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+
+
+@app.middleware("http")
+async def protect(request: Request, call_next):
+    if request.url.path == "/api/upload" and int(request.headers.get("content-length") or 0) > MAX_UPLOAD_MB * 2**20:
+        return JSONResponse({"detail": f"File is larger than {MAX_UPLOAD_MB} MB"}, status_code=413)
+    response = await call_next(request)
+    response.headers.update({"Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff",
+                             "Referrer-Policy": "same-origin", "X-Frame-Options": "DENY"})
+    return response
+
+
+# ---------------------------------------------------------------- auth helpers
+
+def client_ip(request: Request) -> str:
+    if TRUST_PROXY:
+        forwarded = request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def session_user(request: Request) -> Optional[dict]:
+    uid, username = request.session.get("uid"), request.session.get("username")
+    if not uid:
         return None
-    finally:
-        cnx.close()
+    return {"id": uid, "username": username, "admin": bool(ADMIN_USERNAME) and username == ADMIN_USERNAME}
 
-def create_user(username: str, name: str, password: str) -> int:
-    """Create a new user and return user_id"""
-    cnx = get_connection()
-    try:
-        cur = cnx.cursor()
-        cur.execute(
-            "INSERT INTO user (username, name, password) VALUES (%s, %s, %s)",
-            (username, name, hash_password(password))
-        )
-        user_id = cur.lastrowid
-        cnx.commit()
-        cur.close()
-        return user_id
-    finally:
-        cnx.close()
 
-def get_current_user(credentials: HTTPBasicCredentials = Depends(security)) -> int:
-    """Dependency to get current authenticated user"""
-    user_id = verify_user(credentials.username, credentials.password)
-    if user_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid credentials",
-            headers={"WWW-Authenticate": "Basic"},
-        )
-    return user_id
+def current_user(request: Request) -> dict:
+    user = session_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Please log in")
+    return user
 
-def require_valid_range(start: datetime, end: datetime):
-    if end <= start:
-        raise HTTPException(status_code=400, detail="end must be after start")
 
-# Authentication endpoints
+def log_in(request: Request, user_id: int, username: str):
+    request.session.clear()
+    request.session.update(uid=user_id, username=username)
+
+
+def landing_for(user_id: int) -> str:
+    return "/chat" if metrics.coverage(user_id)["has_data"] else "/upload"
+
+
+class Login(BaseModel):
+    username: str = Field(max_length=100)
+    password: str = Field(max_length=200)
+
+
+class Register(BaseModel):
+    username: str = Field(min_length=3, max_length=40, pattern=r"^[A-Za-z0-9_.-]+$")
+    name: str = Field(min_length=1, max_length=100)
+    password: str = Field(min_length=8, max_length=128)
+
+
 @app.post("/api/register")
-async def register(username: str = Form(...), name: str = Form(...), password: str = Form(...)):
-    """Register a new user"""
-    try:
-        # Check if user already exists
-        cnx = get_connection()
-        try:
-            cur = cnx.cursor()
-            cur.execute("SELECT user_id FROM user WHERE username = %s", (username,))
-            if cur.fetchone():
-                raise HTTPException(status_code=400, detail="Username already exists")
-            cur.close()
-        finally:
-            cnx.close()
-        
-        user_id = create_user(username, name, password)
-        return {"success": True, "user_id": user_id, "message": "User created successfully"}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+def register(body: Register, request: Request):
+    if not signups.hit(client_ip(request)):
+        raise HTTPException(429, "Too many sign-ups from your network. Try again later.")
+    if body.username.lower() == ADMIN_USERNAME.lower() or fetch_one(
+            "SELECT 1 AS x FROM user WHERE username = %s", (body.username,)):
+        raise HTTPException(400, "That username is taken")
+    user_id, _ = execute("INSERT INTO user (username, name, password) VALUES (%s, %s, %s)",
+                         (body.username, body.name, hash_password(body.password)))
+    log_in(request, user_id, body.username)
+    return {"next": "/upload"}
+
 
 @app.post("/api/login")
-async def login(username: str = Form(...), password: str = Form(...)):
-    """Login endpoint"""
-    user_id = verify_user(username, password)
-    if user_id is None:
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-    return {"success": True, "user_id": user_id}
+def login(body: Login, request: Request):
+    key = f"{client_ip(request)}|{body.username.lower()}"
+    if not login_failures.allowed(key):
+        raise HTTPException(429, "Too many failed attempts. Try again in a few minutes.")
+    row = fetch_one("SELECT user_id, username, password FROM user WHERE username = %s", (body.username,))
+    if not row or not check_password(body.password, row["password"]):
+        login_failures.record(key)
+        raise HTTPException(401, "Wrong username or password")
+    if is_legacy_hash(row["password"]):
+        execute("UPDATE user SET password = %s WHERE user_id = %s", (hash_password(body.password), row["user_id"]))
+    log_in(request, row["user_id"], row["username"])
+    return {"next": landing_for(row["user_id"])}
+
+
+@app.post("/api/logout")
+def logout(request: Request):
+    request.session.clear()
+    return {"ok": True}
+
 
 @app.get("/api/me")
-async def get_me(user_id: int = Depends(get_current_user)):
-    """Get current user info"""
-    cnx = get_connection()
-    try:
-        cur = cnx.cursor(dictionary=True)
-        cur.execute("SELECT user_id, username, name FROM user WHERE user_id = %s", (user_id,))
-        user = cur.fetchone()
-        cur.close()
-        return user
-    finally:
-        cnx.close()
+def me(user: dict = Depends(current_user)):
+    row = fetch_one("SELECT name FROM user WHERE user_id = %s", (user["id"],))
+    if not row:  # the account was deleted in another tab
+        raise HTTPException(status_code=401, detail="Please log in")
+    return {"username": user["username"], "name": row["name"], "is_admin": user["admin"],
+            "coverage": metrics.coverage(user["id"]), "providers": agent.available(user["admin"]),
+            "quota": chat_service.quota(user["id"], user["admin"])}
+
 
 @app.delete("/api/user/delete")
-async def delete_user(user_id: int = Depends(get_current_user)):
-    """Delete current user and all associated data"""
+def delete_account(request: Request, user: dict = Depends(current_user)):
+    if user["admin"]:
+        raise HTTPException(400, "The admin account can't be deleted here")
     cnx = get_connection()
     try:
         cur = cnx.cursor()
-        
-        # Delete all user data (in order due to foreign key constraints)
-        # Delete chat messages
-        cur.execute("DELETE cm FROM chat_message cm JOIN chats c ON cm.chat_id = c.chat_id WHERE c.user_id = %s", (user_id,))
-        
-        # Delete chats
-        cur.execute("DELETE FROM chats WHERE user_id = %s", (user_id,))
-        
-        # Delete metadata entries
-        cur.execute("""
-            DELETE me FROM metadata_entry me 
-            JOIN health_record hr ON me.record_id = hr.record_id 
-            WHERE hr.user_id = %s
-        """, (user_id,))
-        
-        # Delete health records
-        cur.execute("DELETE FROM health_record WHERE user_id = %s", (user_id,))
-        
-        # Delete health samples
-        cur.execute("DELETE FROM health_sample WHERE user_id = %s", (user_id,))
-        
-        # Delete HRV data
-        cur.execute("DELETE FROM hrv WHERE user_id = %s", (user_id,))
-        
-        # Delete activity summaries
-        cur.execute("DELETE FROM activity_summary WHERE user_id = %s", (user_id,))
-        
-        # Delete workouts
-        cur.execute("DELETE FROM workout WHERE user_id = %s", (user_id,))
-        
-        # Finally, delete the user
-        cur.execute("DELETE FROM user WHERE user_id = %s", (user_id,))
-        
+        delete_health_data(cur, user["id"])
+        cur.execute("DELETE FROM chats WHERE user_id = %s", (user["id"],))  # messages cascade
+        cur.execute("DELETE FROM user WHERE user_id = %s", (user["id"],))
         cnx.commit()
-        cur.close()
-        
-        return {"success": True, "message": "User account and all data deleted successfully"}
-    except Exception as e:
-        cnx.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to delete user: {str(e)}")
     finally:
         cnx.close()
+    metrics.forget(user["id"])
+    request.session.clear()
+    return {"ok": True}
 
-# Upload endpoint
+
+# ---------------------------------------------------------------- upload
+
 @app.post("/api/upload")
-async def upload_export(file: UploadFile = File(...), user_id: int = Depends(get_current_user)):
-    """Upload and process Apple Health export zip file"""
-    if not file.filename.endswith('.zip'):
-        raise HTTPException(status_code=400, detail="Only ZIP files are allowed")
-    
-    # Create user-specific upload directory
-    user_upload_dir = UPLOAD_DIR / str(user_id)
-    user_upload_dir.mkdir(exist_ok=True)
-    
-    # Save uploaded file
-    zip_path = user_upload_dir / file.filename
+def upload(file: UploadFile = File(...), user: dict = Depends(current_user)):
+    """Import an Apple Health export zip, streaming export.xml straight out of the archive."""
+    uid = user["id"]
+    if not (file.filename or "").lower().endswith(".zip"):
+        raise HTTPException(400, "Please upload the .zip file Apple Health gave you")
+    if not uploads.hit(uid):
+        raise HTTPException(429, "You've uploaded a few times already. Try again in an hour.")
+    with importing_lock:
+        if uid in importing:
+            raise HTTPException(409, "An import is already running for your account")
+        importing.add(uid)
     try:
-        with open(zip_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-        
-        # Extract zip file
-        extract_dir = user_upload_dir / "extracted"
-        if extract_dir.exists():
-            shutil.rmtree(extract_dir)
-        extract_dir.mkdir()
-        
-        with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-            zip_ref.extractall(extract_dir)
-        
-        # Look for export.xml in apple_health_export folder
-        export_xml = extract_dir / "apple_health_export" / "export.xml"
-        if not export_xml.exists():
-            # Try direct export.xml
-            export_xml = extract_dir / "export.xml"
-            if not export_xml.exists():
-                raise HTTPException(
-                    status_code=400, 
-                    detail="Could not find export.xml in apple_health_export folder"
-                )
-        
-        # Run stream_import directly
-        db_cfg = {
-            "host": os.getenv("DB_HOST", "192.168.122.11"),
-            "port": int(os.getenv("DB_PORT", "3306")),
-            "database": os.getenv("DB_NAME", "apple_health"),
-            "user": os.getenv("DB_USER", "havok"),
-            "password": os.getenv("DB_PASS", "maria"),
-        }
-        
-        try:
-            stream_import(str(export_xml), db_cfg, user_id)
-        except Exception as err:
-            raise HTTPException(
-                status_code=500,
-                detail=f"Import failed: {str(err)}"
-            )
-        
-        # Cleanup
-        shutil.rmtree(extract_dir)
-        zip_path.unlink()
-        
-        return {
-            "success": True,
-            "message": "Health data imported successfully",
-            "output": "Import completed directly via module."
-        }
-        
+        with zipfile.ZipFile(file.file) as archive:
+            names = set(archive.namelist())
+            name = next((n for n in ("apple_health_export/export.xml", "export.xml") if n in names), None)
+            if name is None:
+                raise HTTPException(400, "This zip doesn't contain export.xml. Use Export All Health Data in the Health app.")
+            if archive.getinfo(name).file_size > MAX_XML_GB * 2**30:
+                raise HTTPException(400, "export.xml is too large")
+            with archive.open(name) as xml:
+                count = stream_import(xml, DB_CONFIG, uid)
     except zipfile.BadZipFile:
-        raise HTTPException(status_code=400, detail="Invalid ZIP file")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-# Protected endpoints - require authentication
-@app.get("/api/users/{user_id}/hrv/daily", response_model=List[HRVDaily])
-def hrv_daily(user_id: int,
-              start: datetime = Query(..., description="ISO 8601 datetime, e.g., 2024-06-01T00:00:00Z"),
-              end:   datetime = Query(..., description="ISO 8601 datetime, e.g., 2024-07-01T00:00:00Z"),
-              current_user: int = Depends(get_current_user)):
-    require_valid_range(start, end)
-    s, e = as_sql_ts(start), as_sql_ts(end)
-    sql = """
-      SELECT DATE(start_date) AS day, AVG(value) AS avg_sdnn_ms
-      FROM hrv
-      WHERE user_id=%s AND start_date >= %s AND start_date < %s
-      GROUP BY DATE(start_date)
-      ORDER BY day
-    """
-    return fetch_all(sql, (user_id, s, e))
-
-@app.get("/api/users/{user_id}/heart-rate/daily", response_model=List[HRDaily])
-def heart_rate_daily(user_id: int,
-                     start: datetime = Query(...),
-                     end:   datetime = Query(...),
-                     limit: int = Query(500, ge=1, le=5000),
-                     offset: int = Query(0, ge=0),
-                     current_user: int = Depends(get_current_user)):
-    require_valid_range(start, end)
-    s, e = as_sql_ts(start), as_sql_ts(end)
-    sql = """
-      SELECT DATE(start_time) AS day,
-             AVG(avg_value)   AS avg_bpm,
-             MIN(min_value)   AS min_bpm,
-             MAX(max_value)   AS max_bpm,
-             unit
-      FROM health_sample
-      WHERE user_id=%s
-        AND sample_type='heart_rate'
-        AND start_time >= %s AND end_time < %s
-      GROUP BY DATE(start_time), unit
-      ORDER BY day
-      LIMIT %s OFFSET %s
-    """
-    return fetch_all(sql, (user_id, s, e, limit, offset))
-
-@app.get("/api/users/{user_id}/activity/summary", response_model=List[ActivitySummaryOut])
-def activity_summary(user_id: int,
-                     start: datetime = Query(...),
-                     end:   datetime = Query(...),
-                     current_user: int = Depends(get_current_user)):
-    require_valid_range(start, end)
-    s, e = as_sql_ts(start), as_sql_ts(end)
-    sql = """
-      SELECT date, active_energy_burned, move_time, exercise_time, stand_hours
-      FROM activity_summary
-      WHERE user_id=%s AND date >= DATE(%s) AND date < DATE(%s)
-      ORDER BY date
-    """
-    return fetch_all(sql, (user_id, s, e))
-
-@app.get("/api/users/{user_id}/workouts", response_model=List[WorkoutOut])
-def workouts(user_id: int,
-             start: datetime = Query(...),
-             end:   datetime = Query(...),
-             limit: int = Query(200, ge=1, le=2000),
-             offset: int = Query(0, ge=0),
-             current_user: int = Depends(get_current_user)):
-    require_valid_range(start, end)
-    s, e = as_sql_ts(start), as_sql_ts(end)
-    sql = """
-      SELECT workout_id, activity_type, duration, duration_unit,
-             total_distance, total_distance_unit, total_energy_burned, total_energy_burned_unit,
-             start_date, end_date, source_name
-      FROM workout
-      WHERE user_id=%s AND start_date >= %s AND start_date < %s
-      ORDER BY start_date
-      LIMIT %s OFFSET %s
-    """
-    return fetch_all(sql, (user_id, s, e, limit, offset))
-
-@app.get("/api/users/{user_id}/heart-rate/motion-context", response_model=List[MotionContextCount])
-def motion_context_counts(user_id: int,
-                          start: datetime = Query(...),
-                          end:   datetime = Query(...),
-                          current_user: int = Depends(get_current_user)):
-    require_valid_range(start, end)
-    s, e = as_sql_ts(start), as_sql_ts(end)
-    sql = """
-      SELECT me.meta_value AS motion_context, COUNT(*) AS count
-      FROM metadata_entry me
-      JOIN health_record hr ON hr.record_id = me.record_id
-      WHERE hr.user_id=%s
-        AND me.meta_key='HKMetadataKeyHeartRateMotionContext'
-        AND hr.start_date >= %s AND hr.start_date < %s
-      GROUP BY me.meta_value
-      ORDER BY count DESC
-    """
-    return fetch_all(sql, (user_id, s, e))
-
-# Optional GET overview with query params
-@app.get("/api/users/{user_id}/overview", response_model=OverviewOut)
-def overview_get(user_id: int,
-                 start: datetime = Query(...),
-                 end:   datetime = Query(...),
-                 current_user: int = Depends(get_current_user)):
-    require_valid_range(start, end)
-    return _overview_common(user_id, start, end)
-
-# POST overview with body params
-@app.post("/api/users/{user_id}/overview", response_model=OverviewOut)
-def overview_post(user_id: int, body: DateRange, current_user: int = Depends(get_current_user)):
-    require_valid_range(body.start, body.end)
-    return _overview_common(user_id, body.start, body.end)
-
-@app.get("/api/users/{user_id}/daily-snapshot", response_model=List[DailySnapshotOut])
-def daily_snapshot(user_id: int,
-                   start: datetime = Query(...),
-                   end: datetime = Query(...),
-                   current_user: int = Depends(get_current_user)):
-    """Get daily snapshots using fn_user_daily_snapshot stored function"""
-    require_valid_range(start, end)
-    
-    # Generate list of dates between start and end
-    start_date = start.date()
-    end_date = end.date()
-    
-    results = []
-    current_date = start_date
-    
-    cnx = get_connection()
-    try:
-        cur = cnx.cursor()
-        while current_date < end_date:
-            # Call the stored function
-            cur.execute("SELECT fn_user_daily_snapshot(%s, %s) AS snapshot", (user_id, current_date))
-            row = cur.fetchone()
-            
-            if row and row[0]:
-                try:
-                    snapshot_data = json.loads(row[0])
-                    results.append(DailySnapshotOut(
-                        day=current_date,
-                        snapshot=snapshot_data
-                    ))
-                except json.JSONDecodeError:
-                    # Skip invalid JSON
-                    pass
-            
-            current_date += timedelta(days=1)
-        
-        cur.close()
-        return results
+        raise HTTPException(400, "That file isn't a valid zip")
+    except ValueError as err:
+        raise HTTPException(400, str(err))
+    except HTTPException:
+        raise
+    except Exception:
+        log.exception("Import failed for user %s", uid)
+        raise HTTPException(500, "Import failed. Your previous data is unchanged.")
     finally:
-        cnx.close()
+        with importing_lock:
+            importing.discard(uid)
+    metrics.forget(uid)
+    return {"entries": count, "coverage": metrics.coverage(uid)}
 
-def _overview_common(user_id: int, start: datetime, end: datetime) -> OverviewOut:
-    s, e = as_sql_ts(start), as_sql_ts(end)
 
-    latest_hrv = fetch_one(
-        "SELECT value FROM hrv WHERE user_id=%s AND start_date < %s ORDER BY start_date DESC LIMIT 1",
-        (user_id, e)
-    )
+# ---------------------------------------------------------------- data
 
-    # rolling 7-day HRV baseline within the provided window end
-    e_dt = end.astimezone(timezone.utc) if end.tzinfo else end.replace(tzinfo=timezone.utc)
-    s7 = as_sql_ts(e_dt - timedelta(days=7))
-    avg_hrv_7d = fetch_one(
-        "SELECT AVG(value) AS v FROM hrv WHERE user_id=%s AND start_date >= %s AND start_date < %s",
-        (user_id, s7, e)
-    )
-
-    hr_stats = fetch_one(
-        """
-        SELECT AVG(avg_value) AS avg_bpm, MIN(min_value) AS min_bpm, MAX(max_value) AS max_bpm
-        FROM health_sample
-        WHERE user_id=%s AND sample_type='heart_rate' AND start_time >= %s AND end_time < %s
-        """,
-        (user_id, s, e)
-    )
-
-    return OverviewOut(
-        window_start=s,
-        window_end=e,
-        latest_hrv_ms=(latest_hrv["value"] if latest_hrv else None),
-        avg_hrv_7d_ms=(avg_hrv_7d["v"] if avg_hrv_7d and avg_hrv_7d["v"] is not None else None),
-        latest_hr_avg_bpm=(hr_stats["avg_bpm"] if hr_stats and hr_stats["avg_bpm"] is not None else None),
-        hr_min_bpm=(hr_stats["min_bpm"] if hr_stats and hr_stats["min_bpm"] is not None else None),
-        hr_max_bpm=(hr_stats["max_bpm"] if hr_stats and hr_stats["max_bpm"] is not None else None),
-    )
-
-# Chat endpoints
-@app.post("/api/chat/new")
-async def create_new_chat(user_id: int = Depends(get_current_user)):
-    """Create a new chat session"""
-    if not chat_service:
-        raise HTTPException(status_code=503, detail="Chat service not available. Please configure GEMINI_API_KEY")
-    
+def date_range(start: str, end: str):
     try:
-        chat_id = chat_service.create_chat(user_id)
-        return {"success": True, "chat_id": chat_id}
-    except Exception as e:
-        print(f"Error creating chat: {e}")  # Log the actual error
-        raise HTTPException(status_code=500, detail=str(e))
+        s, e = metrics.parse_date(start), metrics.parse_date(end)
+    except ValueError:
+        raise HTTPException(400, "Dates must look like 2025-08-31")
+    if e < s or (e - s).days > 3700:
+        raise HTTPException(400, "Invalid date range")
+    return s, e
+
+
+@app.get("/api/series")
+def get_series(metric: str, start: str, end: str, max_points: int = Query(120, ge=10, le=400),
+               user: dict = Depends(current_user)):
+    if metric not in metrics.METRICS:
+        raise HTTPException(400, "Unknown metric")
+    s, e = date_range(start, end)
+    return metrics.series(user["id"], metric, s, e, max_points)
+
+
+@app.get("/api/activity")
+def get_activity(start: str, end: str, user: dict = Depends(current_user)):
+    return metrics.activity(user["id"], *date_range(start, end))
+
+
+@app.get("/api/workouts")
+def get_workouts(start: str, end: str, user: dict = Depends(current_user)):
+    return metrics.workouts(user["id"], *date_range(start, end))
+
+
+# ---------------------------------------------------------------- chat
+
+class ChatMessage(BaseModel):
+    message: str = Field(max_length=5000)
+    provider: str = "groq"
+
+
+class ChatRename(BaseModel):
+    new_name: str = Field(max_length=100)
+
+
+@app.post("/api/chat/new")
+def chat_new(user: dict = Depends(current_user)):
+    try:
+        return {"chat_id": chat_service.create_chat(user["id"])}
+    except chat_service.QuotaError as err:
+        raise HTTPException(429, str(err))
+
 
 @app.get("/api/chat/list")
-async def list_chats(user_id: int = Depends(get_current_user)):
-    """Get all chats for current user"""
-    if not chat_service:
-        raise HTTPException(status_code=503, detail="Chat service not available")
-    
-    try:
-        chats = chat_service.get_user_chats(user_id)
-        return {"success": True, "chats": chats}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+def chat_list(user: dict = Depends(current_user)):
+    return {"chats": chat_service.list_chats(user["id"])}
+
 
 @app.get("/api/chat/{chat_id}/messages")
-async def get_chat_messages(chat_id: str, user_id: int = Depends(get_current_user)):
-    """Get all messages for a chat"""
-    if not chat_service:
-        raise HTTPException(status_code=503, detail="Chat service not available")
-    
+def chat_messages(chat_id: str, user: dict = Depends(current_user)):
     try:
-        messages = chat_service.get_chat_messages(chat_id, user_id)
-        return {"success": True, "messages": messages}
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        return {"messages": chat_service.get_messages(chat_id, user["id"])}
+    except LookupError as err:
+        raise HTTPException(404, str(err))
+
 
 @app.post("/api/chat/{chat_id}/message")
-async def send_chat_message(chat_id: str, message_data: ChatMessage, user_id: int = Depends(get_current_user)):
-    """Send a message in a chat"""
-    if not chat_service:
-        raise HTTPException(status_code=503, detail="Chat service not available")
-    
+def chat_send(chat_id: str, body: ChatMessage, user: dict = Depends(current_user)):
     try:
-        result = chat_service.send_message(
-            chat_id, 
-            user_id, 
-            message_data.message, 
-            message_data.use_health_data,
-            message_data.insight_type
-        )
-        return result
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        return chat_service.send_message(chat_id, user, body.message, body.provider)
+    except LookupError as err:
+        raise HTTPException(404, str(err))
+    except ValueError as err:
+        raise HTTPException(400, str(err))
+    except chat_service.QuotaError as err:
+        raise HTTPException(429, str(err))
+    except chat_service.ProviderUnavailable as err:
+        raise HTTPException(503, str(err))
+    except agent.LLMBusy:
+        raise HTTPException(503, "The AI provider is busy right now (the demo shares a free quota). "
+                                 "That attempt wasn't counted: try again in a few seconds, or switch provider.")
+    except agent.LLMError:
+        raise HTTPException(502, "The AI provider didn't respond. That attempt wasn't counted, so try again.")
+    except Exception:
+        log.exception("Chat failed")
+        raise HTTPException(500, "Something went wrong while answering. Please try again.")
+
 
 @app.delete("/api/chat/{chat_id}")
-async def delete_chat(chat_id: str, user_id: int = Depends(get_current_user)):
-    """Delete a chat and all its messages"""
-    if not chat_service:
-        raise HTTPException(status_code=503, detail="Chat service not available")
-    
-    try:
-        success = chat_service.delete_chat(chat_id, user_id)
-        if not success:
-            raise HTTPException(status_code=404, detail="Chat not found")
-        return {"success": True, "message": "Chat deleted successfully"}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+def chat_delete(chat_id: str, user: dict = Depends(current_user)):
+    if not chat_service.delete_chat(chat_id, user["id"]):
+        raise HTTPException(404, "Chat not found")
+    return {"ok": True}
+
 
 @app.put("/api/chat/{chat_id}/rename")
-async def rename_chat(chat_id: str, rename_data: ChatRename, user_id: int = Depends(get_current_user)):
-    """Rename a chat"""
-    if not chat_service:
-        raise HTTPException(status_code=503, detail="Chat service not available")
-    
-    try:
-        success = chat_service.rename_chat(chat_id, user_id, rename_data.new_name)
-        if not success:
-            raise HTTPException(status_code=404, detail="Chat not found")
-        return {"success": True, "message": "Chat renamed successfully"}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+def chat_rename(chat_id: str, body: ChatRename, user: dict = Depends(current_user)):
+    if not chat_service.rename_chat(chat_id, user["id"], body.new_name):
+        raise HTTPException(404, "Chat not found")
+    return {"ok": True}
 
-# Serve static files - must be after all route definitions
-@app.get("/static/style.css")
-async def serve_css():
-    return FileResponse("css/style.css", media_type="text/css")
 
-@app.get("/static/dashboard.js")
-async def serve_dashboard_js():
-    return FileResponse("js/dashboard.js", media_type="application/javascript")
+# ---------------------------------------------------------------- pages
 
-@app.get("/static/auth.js")
-async def serve_auth_js():
-    return FileResponse("js/auth.js", media_type="application/javascript")
+def page(request: Request, name: str, protected: bool = True):
+    user = session_user(request)
+    if protected and not user:
+        return RedirectResponse("/login", status_code=303)
+    return templates.TemplateResponse(request, name, {"user": user, "active": name.split(".")[0]})
 
-@app.get("/static/register.js")
-async def serve_register_js():
-    return FileResponse("js/register.js", media_type="application/javascript")
-
-@app.get("/static/upload.js")
-async def serve_upload_js():
-    return FileResponse("js/upload.js", media_type="application/javascript")
-
-@app.get("/static/chat.js")
-async def serve_chat_js():
-    return FileResponse("js/chat.js", media_type="application/javascript")
-
-@app.get("/favicon.ico")
-async def serve_favicon():
-    return FileResponse("favicon.ico", media_type="image/x-icon")
 
 @app.get("/")
-async def serve_login():
-    return FileResponse("html/login.html")
+def landing(request: Request):
+    return page(request, "landing.html", protected=False)
 
-@app.get("/register")
-async def serve_register():
-    return FileResponse("html/register.html")
+
+@app.get("/login")
+def login_page(request: Request):
+    user = session_user(request)
+    if user:
+        return RedirectResponse(landing_for(user["id"]), status_code=303)
+    return page(request, "auth.html", protected=False)
+
 
 @app.get("/upload")
-async def serve_upload():
-    return FileResponse("html/upload.html")
+def upload_page(request: Request):
+    return page(request, "upload.html")
+
 
 @app.get("/dashboard")
-async def serve_dashboard():
-    return FileResponse("html/dashboard.html")
+def dashboard_page(request: Request):
+    return page(request, "dashboard.html")
 
-@app.get("/static/logo.png")
-async def serve_logo():
-    return FileResponse("light.png", media_type="image/png")
 
 @app.get("/chat")
-async def serve_chat():
-    return FileResponse("html/chat.html")
+def chat_page(request: Request):
+    return page(request, "chat.html")
 
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    return FileResponse("static/favicon.ico", media_type="image/x-icon")
+
+
+if __name__ == "__main__":
+    uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")))

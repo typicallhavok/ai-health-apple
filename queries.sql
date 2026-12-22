@@ -120,6 +120,16 @@ CREATE TABLE chat_messages (
     FOREIGN KEY (chat_id) REFERENCES chats(chat_id) ON DELETE CASCADE
 );
 
+-- Create AI_USAGE table (each prompt a user sends; enforces the per-user limits)
+CREATE TABLE ai_usage (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    user_id INT NOT NULL,
+    tokens INT NOT NULL DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    KEY idx_usage_user (user_id, created_at),
+    KEY idx_usage_time (created_at)
+);
+
 -- Create indexes for performance
 CREATE INDEX idx_hrv_user_date ON hrv(user_id, start_date);
 CREATE INDEX idx_workout_user_date ON workout(user_id, start_date);
@@ -130,11 +140,11 @@ CREATE INDEX idx_health_record_user_date ON health_record(user_id, start_date);
 -- 2. INSERT STATEMENTS (Sample Data)
 -- ============================================
 
--- Insert sample users (password is SHA-256 hash of 'abcd')
+-- Insert sample users (the password 'disabled' is not a valid hash, so these demo accounts cannot log in)
 INSERT INTO user (username, name, password)
 VALUES 
-('havok', 'Akshay', '88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589'),
-('john_doe', 'John Doe', '5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8');
+('havok', 'Akshay', 'disabled'),
+('john_doe', 'John Doe', 'disabled');
 
 -- Insert sample health records
 INSERT INTO health_record (user_id, type, unit, value, source_name, device, creation_date, start_date, end_date)
@@ -168,51 +178,10 @@ VALUES
 
 DELIMITER //
 
--- Trigger 1: Auto-populate HRV table from health_record
+-- HRV rows, daily heart-rate aggregates and motion context are filled by transfer.py
+-- in batches (per-row triggers made imports slow). Drop them from older databases.
 DROP TRIGGER IF EXISTS after_insert_health_record //
-CREATE TRIGGER after_insert_health_record
-AFTER INSERT ON health_record
-FOR EACH ROW
-BEGIN
-  -- Extract HRV (SDNN) measurements
-  IF NEW.type = 'HKQuantityTypeIdentifierHeartRateVariabilitySDNN' THEN
-    INSERT INTO hrv (user_id, value, unit, creation_date, start_date, end_date)
-    VALUES (NEW.user_id, NEW.value, NEW.unit, NEW.creation_date, NEW.start_date, NEW.end_date);
-  END IF;
-
-  -- Aggregate heart rate into health_sample
-  IF NEW.type = 'HKQuantityTypeIdentifierHeartRate' THEN
-    INSERT INTO health_sample
-      (user_id, sample_type, avg_value, min_value, max_value, unit, start_time, end_time)
-    VALUES (
-      NEW.user_id,
-      'heart_rate',
-      NEW.value,
-      NEW.value,
-      NEW.value,
-      NEW.unit,
-      DATE(NEW.start_date),
-      DATE(NEW.end_date)
-    )
-    ON DUPLICATE KEY UPDATE
-      avg_value = (avg_value + VALUES(avg_value)) / 2,
-      min_value = LEAST(min_value, VALUES(min_value)),
-      max_value = GREATEST(max_value, VALUES(max_value));
-  END IF;
-END //
-
--- Trigger 2: Append motion context to health records
 DROP TRIGGER IF EXISTS after_insert_metadata //
-CREATE TRIGGER after_insert_metadata
-AFTER INSERT ON metadata_entry
-FOR EACH ROW
-BEGIN
-  IF NEW.meta_key = 'HKMetadataKeyHeartRateMotionContext' THEN
-    UPDATE health_record
-    SET device = CONCAT(COALESCE(device, ''), ' | MotionContext=', COALESCE(NEW.meta_value, ''))
-    WHERE record_id = NEW.record_id;
-  END IF;
-END //
 
 -- Trigger 3: Cascade delete user data
 DROP TRIGGER IF EXISTS before_delete_user //
@@ -309,6 +278,28 @@ DELIMITER ;
 -- ============================================
 -- 5. STORED FUNCTIONS
 -- ============================================
+
+-- Function 0: "now" for a user = their most recent data (exports are rarely from today)
+DELIMITER //
+
+DROP FUNCTION IF EXISTS fn_data_anchor //
+CREATE FUNCTION fn_data_anchor(p_user_id INT)
+RETURNS DATETIME
+READS SQL DATA
+DETERMINISTIC
+BEGIN
+  DECLARE v_latest DATETIME;
+  SELECT MAX(latest) INTO v_latest FROM (
+    SELECT MAX(start_date) AS latest FROM hrv WHERE user_id = p_user_id
+    UNION ALL
+    SELECT MAX(start_time) FROM health_sample WHERE user_id = p_user_id
+    UNION ALL
+    SELECT MAX(start_date) FROM workout WHERE user_id = p_user_id
+  ) AS dates;
+  RETURN COALESCE(v_latest, NOW());
+END //
+
+DELIMITER ;
 
 DELIMITER //
 
@@ -408,29 +399,29 @@ BEGIN
     SELECT AVG(value) INTO v_hrv_old
     FROM hrv
     WHERE user_id = p_user_id
-    AND start_date BETWEEN DATE_SUB(NOW(), INTERVAL p_days DAY) 
-                       AND DATE_SUB(NOW(), INTERVAL p_days/2 DAY);
+    AND start_date BETWEEN DATE_SUB(fn_data_anchor(p_user_id), INTERVAL p_days DAY) 
+                       AND DATE_SUB(fn_data_anchor(p_user_id), INTERVAL p_days/2 DAY);
     
     -- HRV average for second half of period
     SELECT AVG(value) INTO v_hrv_new
     FROM hrv
     WHERE user_id = p_user_id
-    AND start_date >= DATE_SUB(NOW(), INTERVAL p_days/2 DAY);
+    AND start_date >= DATE_SUB(fn_data_anchor(p_user_id), INTERVAL p_days/2 DAY);
     
     -- Heart rate average for first half of period
     SELECT AVG(avg_value) INTO v_hr_old
     FROM health_sample
     WHERE user_id = p_user_id
     AND sample_type = 'heart_rate'
-    AND start_time BETWEEN DATE_SUB(NOW(), INTERVAL p_days DAY) 
-                       AND DATE_SUB(NOW(), INTERVAL p_days/2 DAY);
+    AND start_time BETWEEN DATE_SUB(fn_data_anchor(p_user_id), INTERVAL p_days DAY) 
+                       AND DATE_SUB(fn_data_anchor(p_user_id), INTERVAL p_days/2 DAY);
     
     -- Heart rate average for second half of period
     SELECT AVG(avg_value) INTO v_hr_new
     FROM health_sample
     WHERE user_id = p_user_id
     AND sample_type = 'heart_rate'
-    AND start_time >= DATE_SUB(NOW(), INTERVAL p_days/2 DAY);
+    AND start_time >= DATE_SUB(fn_data_anchor(p_user_id), INTERVAL p_days/2 DAY);
     
     -- Determine HRV trend (>5% change threshold)
     SET v_hrv_trend = CASE 
@@ -476,19 +467,19 @@ BEGIN
     FROM (
         SELECT start_date FROM hrv 
         WHERE user_id = p_user_id 
-        AND start_date >= DATE_SUB(NOW(), INTERVAL p_days DAY)
+        AND start_date >= DATE_SUB(fn_data_anchor(p_user_id), INTERVAL p_days DAY)
         
         UNION
         
         SELECT start_time FROM health_sample 
         WHERE user_id = p_user_id 
-        AND start_time >= DATE_SUB(NOW(), INTERVAL p_days DAY)
+        AND start_time >= DATE_SUB(fn_data_anchor(p_user_id), INTERVAL p_days DAY)
         
         UNION
         
         SELECT start_date FROM workout 
         WHERE user_id = p_user_id 
-        AND start_date >= DATE_SUB(NOW(), INTERVAL p_days DAY)
+        AND start_date >= DATE_SUB(fn_data_anchor(p_user_id), INTERVAL p_days DAY)
     ) AS all_dates;
     
     -- Calculate percentage score
@@ -520,7 +511,7 @@ BEGIN
     SELECT COUNT(DISTINCT DATE(start_date)) INTO v_workout_days
     FROM workout
     WHERE user_id = p_user_id
-    AND start_date >= DATE_SUB(NOW(), INTERVAL p_days DAY);
+    AND start_date >= DATE_SUB(fn_data_anchor(p_user_id), INTERVAL p_days DAY);
     
     -- Count days with above-average HRV
     SELECT COUNT(*) INTO v_high_hrv_days
@@ -528,12 +519,12 @@ BEGIN
         SELECT DATE(start_date) AS day, AVG(value) AS avg_hrv
         FROM hrv
         WHERE user_id = p_user_id
-        AND start_date >= DATE_SUB(NOW(), INTERVAL p_days DAY)
+        AND start_date >= DATE_SUB(fn_data_anchor(p_user_id), INTERVAL p_days DAY)
         GROUP BY DATE(start_date)
         HAVING avg_hrv > (
             SELECT AVG(value) FROM hrv 
             WHERE user_id = p_user_id
-            AND start_date >= DATE_SUB(NOW(), INTERVAL p_days DAY)
+            AND start_date >= DATE_SUB(fn_data_anchor(p_user_id), INTERVAL p_days DAY)
         )
     ) AS high_hrv;
     
@@ -545,9 +536,9 @@ BEGIN
         SELECT DISTINCT DATE(start_date) 
         FROM workout 
         WHERE user_id = p_user_id
-        AND start_date >= DATE_SUB(NOW(), INTERVAL p_days DAY)
+        AND start_date >= DATE_SUB(fn_data_anchor(p_user_id), INTERVAL p_days DAY)
     )
-    AND h.start_date >= DATE_SUB(NOW(), INTERVAL p_days DAY);
+    AND h.start_date >= DATE_SUB(fn_data_anchor(p_user_id), INTERVAL p_days DAY);
     
     -- Average HRV on rest days
     SELECT AVG(h.value) INTO v_avg_hrv_rest
@@ -557,9 +548,9 @@ BEGIN
         SELECT DISTINCT DATE(start_date) 
         FROM workout 
         WHERE user_id = p_user_id
-        AND start_date >= DATE_SUB(NOW(), INTERVAL p_days DAY)
+        AND start_date >= DATE_SUB(fn_data_anchor(p_user_id), INTERVAL p_days DAY)
     )
-    AND h.start_date >= DATE_SUB(NOW(), INTERVAL p_days DAY);
+    AND h.start_date >= DATE_SUB(fn_data_anchor(p_user_id), INTERVAL p_days DAY);
     
     -- Build correlation summary
     SET v_correlation = CONCAT(

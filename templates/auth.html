@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Sign in · Vital-ai{% endblock %}
+{% block nav %}{% endblock %}
+{% block content %}
+<main class="auth">
+  <div class="auth-card">
+    <a class="brand" href="/">{% include "_logo.html" %} Vital-ai</a>
+    <h2 id="heading">Welcome back</h2>
+    <p class="muted" id="sub" style="margin-top:.4rem">Sign in to upload your health export and chat with your data.</p>
+    <div class="tabs" role="tablist">
+      <button type="button" class="active" data-mode="login" role="tab">Sign in</button>
+      <button type="button" data-mode="register" role="tab">Create account</button>
+    </div>
+    <form id="form" novalidate>
+      <div class="field" data-only="register" hidden><label for="name">Your name</label><input id="name" autocomplete="name" maxlength="100"></div>
+      <div class="field"><label for="username">Username</label><input id="username" autocomplete="username" maxlength="40" required></div>
+      <div class="field"><label for="password">Password</label><input id="password" type="password" autocomplete="current-password" required>
+        <p class="muted small" data-only="register" hidden style="margin-top:.35rem">At least 8 characters.</p></div>
+      <p class="error" id="error" role="alert"></p>
+      <button class="btn btn-primary btn-big" style="width:100%" id="submit">Sign in</button>
+    </form>
+  </div>
+</main>
+{% endblock %}
+{% block scripts %}<script src="/static/js/auth.js"></script>{% endblock %}

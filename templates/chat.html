@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}Chat · Vital-ai{% endblock %}
+{% block content %}
+<div class="chat-shell" id="shell">
+  <aside class="chat-side">
+    <header><button class="btn btn-primary" style="width:100%" id="newChat">+ New chat</button></header>
+    <div class="chat-list" id="chatList"></div>
+  </aside>
+
+  <section class="chat-main">
+    <div class="chat-bar">
+      <button class="btn btn-quiet side-toggle" id="sideToggle" aria-label="Show chats">☰</button>
+      <h2 id="title">New chat</h2>
+      <div class="seg" id="providers" role="group" aria-label="AI model"></div>
+    </div>
+
+    <div class="chat-scroll" id="scroll">
+      <div class="chat-inner" id="messages"></div>
+      <div class="empty" id="empty" hidden>
+        <h1>What would you like to know?</h1>
+        <p class="muted">Ask about your heart rate, HRV, steps, activity and more.</p>
+        <div class="suggest" id="suggest">
+          <button>How has my heart rate variability changed recently? Show a chart.</button>
+          <button>Compare my steps this month with the month before.</button>
+          <button>How consistent has my activity been, and what should I improve?</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="composer">
+      <form id="form">
+        <textarea id="input" rows="1" maxlength="1000" placeholder="Ask about your health data…" aria-label="Your question"></textarea>
+        <button class="btn btn-primary" id="send">Send</button>
+      </form>
+      <div class="composer-meta"><span id="quota"></span><span>Not medical advice</span></div>
+    </div>
+  </section>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/vendor/marked.min.js"></script>
+<script src="/static/vendor/purify.min.js"></script>
+<script src="/static/js/chat.js"></script>
+{% endblock %}

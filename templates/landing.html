@@ -1,0 +1,153 @@
+{% extends "base.html" %}
+{% block title %}Vital-ai · Understand your Apple Watch data{% endblock %}
+{% block nav %}
+<header class="lnav">
+  <div class="container">
+    <a class="brand" href="/">{% include "_logo.html" %} Vital-ai</a>
+    <nav aria-label="Sections">
+      <a href="#features">What you get</a>
+      <a href="#example">Example</a>
+      <a href="#how">How it works</a>
+    </nav>
+    <span class="spacer"></span>
+    {% if user %}<a class="btn btn-primary" href="/chat">Open app</a>{% else %}<a class="btn btn-primary" href="/login">Try it</a>{% endif %}
+  </div>
+</header>
+{% endblock %}
+
+{% block content %}
+<main>
+  <section class="hero">
+    <div class="container">
+      <div>
+        <h1>Understand your Apple Watch data <em>in plain English.</em></h1>
+        <p class="lead">Upload your Health export, then just ask. Get insights, trends and simple suggestions backed by your own numbers.</p>
+        <div class="row">
+          <a class="btn btn-primary btn-big" href="/login">Try it</a>
+          <a class="btn btn-big" href="#example">See an example</a>
+        </div>
+        <p class="fine">Free to try · 2 AI questions a day · delete your data any time</p>
+      </div>
+      <div class="mock" aria-label="Example conversation">
+        <div class="mock-label"><span class="dot"></span> Example with sample data</div>
+        <div class="msg user"><div class="bubble">How has my heart rate variability been this month?</div></div>
+        <div class="msg">
+          <svg class="avatar" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#0f9d8a"/><path d="M5 17h5l3-7 5 13 3-6h6" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <div class="bubble md">
+            <p>Your HRV is <strong>up 12%</strong> on last month, averaging <strong>48 ms</strong>.</p>
+            <div class="msg-chart"><div class="chart-box"><canvas id="heroChart" aria-label="Sample heart rate variability chart"></canvas></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" style="padding-top:2rem">
+    <div class="container">
+      <div class="tiles" aria-label="Sample numbers">
+        <div class="tile card"><div class="label">Steps per day</div><div class="value">8,420</div><div class="delta"><b>↑ 9%</b> vs last month</div></div>
+        <div class="tile card"><div class="label">Average heart rate</div><div class="value">71<span class="unit">bpm</span></div><div class="delta"><b>↓ 3%</b> vs last month</div></div>
+        <div class="tile card"><div class="label">HRV</div><div class="value">48<span class="unit">ms</span></div><div class="delta"><b>↑ 12%</b> vs last month</div></div>
+        <div class="tile card"><div class="label">Exercise</div><div class="value">36<span class="unit">min/day</span></div><div class="delta"><b>↑ 4 min</b> vs last month</div></div>
+      </div>
+      <p class="muted small" style="margin-top:.75rem">Sample data, shown for illustration.</p>
+    </div>
+  </section>
+
+  <section class="section soft" id="features">
+    <div class="container">
+      <div class="section-head">
+        <h2>Insights, suggestions and graphs. Not a wall of numbers.</h2>
+        <p>Vital-ai reads the data in your export and answers like a thoughtful friend who is good with spreadsheets.</p>
+      </div>
+      <div class="features">
+        <article class="card feature">
+          <div class="eyebrow">Insights</div>
+          <h3>What changed, and by how much</h3>
+          <p>Trends, comparisons between months, and the days that stood out.</p>
+          <div class="mini">
+            <div class="insight">Resting heart rate is <b>3 bpm lower</b> than in June.</div>
+            <div class="insight">You were most active on <b>Saturdays</b>, averaging 11,200 steps.</div>
+          </div>
+        </article>
+        <article class="card feature">
+          <div class="eyebrow">Suggestions</div>
+          <h3>Small, practical next steps</h3>
+          <p>Advice based on your own patterns, not generic tips.</p>
+          <div class="mini">
+            <div class="insight">Your steps dip after Wednesday. <b>Try a 15-minute walk after lunch.</b></div>
+            <div class="insight">HRV dropped after two hard days in a row. <b>Plan a lighter day after big ones.</b></div>
+          </div>
+        </article>
+        <article class="card feature">
+          <div class="eyebrow">Graphs</div>
+          <h3>Charts drawn right in the chat</h3>
+          <p>Ask about any metric and see it plotted over the range you care about.</p>
+          <div class="mini"><div class="chart-box"><canvas id="miniChart" aria-label="Sample steps chart"></canvas></div></div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="example">
+    <div class="container example-grid">
+      <div class="section-head" style="margin:0">
+        <h2>Ask anything about your data</h2>
+        <p>Behind the scenes the assistant looks up only the numbers it needs, such as heart rate, HRV, steps and energy, then explains what it found.</p>
+        <ul class="stack muted" style="padding-left:1.1rem;margin-top:1.5rem">
+          <li>“Compare my steps this month with last month.”</li>
+          <li>“Is my heart rate trending down?”</li>
+          <li>“How consistent has my activity been?”</li>
+        </ul>
+      </div>
+      <div class="mock">
+        <div class="mock-label"><span class="dot"></span> Example with sample data</div>
+        <div class="msg user"><div class="bubble">Compare my steps this month with last month and tell me what to do.</div></div>
+        <div class="msg">
+          <svg class="avatar" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#0f9d8a"/><path d="M5 17h5l3-7 5 13 3-6h6" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <div class="bubble md">
+            <p>You're walking <strong>more this month</strong>: <strong>8,420</strong> steps a day, up from 7,730 (<strong>+9%</strong>).</p>
+            <ul>
+              <li>Your best day was <strong>Sat 14th</strong> with 16,200 steps.</li>
+              <li>Midweek is your weak spot, with Wednesdays averaging about 5,900.</li>
+            </ul>
+            <div class="msg-chart"><div class="chart-box"><canvas id="exampleChart" aria-label="Sample steps over 30 days"></canvas></div></div>
+            <p><strong>Suggestion:</strong> add a 15-minute walk after lunch on weekdays. That alone would close most of the gap.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section soft" id="how">
+    <div class="container">
+      <div class="section-head"><h2>Three steps, about two minutes</h2></div>
+      <div class="how">
+        <div><div class="num">1</div><h3>Export from Apple Health</h3><p>On your iPhone, open Health, tap your picture and choose Export All Health Data. Your Apple Watch data is included.</p></div>
+        <div><div class="num">2</div><h3>Upload the zip</h3><p>Sign in and drop the file in. Even years of data import in seconds.</p></div>
+        <div><div class="num">3</div><h3>Ask questions</h3><p>Chat in plain English and get answers with real numbers and charts.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="container">
+      <div class="section-head"><h2>Your data stays yours</h2></div>
+      <div class="features">
+        <div class="card"><h3>Sign-in required</h3><p class="muted" style="margin-top:.5rem">Nothing can be uploaded or read without an account, and you only ever see your own data.</p></div>
+        <div class="card"><h3>Summaries, not dumps</h3><p class="muted" style="margin-top:.5rem">The AI asks for specific numbers it needs. Your raw export is never pasted into a prompt.</p></div>
+        <div class="card"><h3>Delete any time</h3><p class="muted" style="margin-top:.5rem">One button removes your account, your health data and your chats.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="cta soft section" style="background:var(--soft)">
+    <h2>See what your data says</h2>
+    <p>It's free to try.</p>
+    <a class="btn btn-primary btn-big" href="/login">Try it</a>
+  </section>
+</main>
+<footer><div class="container"><span>Vital-ai · not medical advice</span><span>Built with FastAPI, MySQL, Groq and Gemini</span></div></footer>
+{% endblock %}
+
+{% block scripts %}<script src="/static/js/landing.js"></script>{% endblock %}

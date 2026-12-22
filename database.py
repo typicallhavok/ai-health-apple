@@ -1,33 +1,35 @@
-# Database helper functions
-import mysql.connector
-from mysql.connector import pooling
-from typing import List, Dict, Any, Optional
+"""MySQL/MariaDB connection pool and small query helpers."""
 import os
+import threading
+from typing import Any, Dict, List, Optional
+
 from dotenv import load_dotenv
+from mysql.connector import pooling
 
 load_dotenv()
 
-# Database configuration
 DB_CONFIG = {
-    "host": os.getenv("DB_HOST", "192.168.122.11"),
+    "host": os.getenv("DB_HOST", "127.0.0.1"),
     "port": int(os.getenv("DB_PORT", "3306")),
     "database": os.getenv("DB_NAME", "apple_health"),
-    "user": os.getenv("DB_USER", "havok"),
-    "password": os.getenv("DB_PASS", "maria"),
+    "user": os.getenv("DB_USER", ""),
+    "password": os.getenv("DB_PASS", ""),
 }
 
-pool = pooling.MySQLConnectionPool(
-    pool_name="health_pool",
-    pool_size=8,
-    **DB_CONFIG
-)
+_pool = None
+_pool_lock = threading.Lock()
+
 
 def get_connection():
-    """Get a database connection from the pool"""
-    return pool.get_connection()
+    global _pool
+    if _pool is None:  # created on first use, so importing this module never needs the database
+        with _pool_lock:
+            if _pool is None:
+                _pool = pooling.MySQLConnectionPool(pool_name="health_pool", pool_size=32, **DB_CONFIG)
+    return _pool.get_connection()
 
-def fetch_all(sql: str, params: tuple) -> List[Dict[str, Any]]:
-    """Execute query and fetch all results"""
+
+def fetch_all(sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
     cnx = get_connection()
     try:
         cur = cnx.cursor(dictionary=True)
@@ -38,7 +40,21 @@ def fetch_all(sql: str, params: tuple) -> List[Dict[str, Any]]:
     finally:
         cnx.close()
 
-def fetch_one(sql: str, params: tuple) -> Optional[Dict[str, Any]]:
-    """Execute query and fetch one result"""
+
+def fetch_one(sql: str, params: tuple = ()) -> Optional[Dict[str, Any]]:
     rows = fetch_all(sql, params)
     return rows[0] if rows else None
+
+
+def execute(sql: str, params: tuple = ()):
+    """Run one write statement and commit. Returns (lastrowid, rowcount)."""
+    cnx = get_connection()
+    try:
+        cur = cnx.cursor()
+        cur.execute(sql, params)
+        cnx.commit()
+        result = (cur.lastrowid, cur.rowcount)
+        cur.close()
+        return result
+    finally:
+        cnx.close()
