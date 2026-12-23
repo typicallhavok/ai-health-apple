@@ -37,7 +37,7 @@ from transfer import delete_health_data, stream_import
 log = logging.getLogger("vital")
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "")
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "1024"))
-MAX_XML_GB = 6
+MAX_XML_GB = 2  # unpacked size; a bigger cap lets a few uploads fill the disk
 TRUST_PROXY = os.getenv("TRUST_PROXY") == "1"  # read the client IP from X-Forwarded-For (only behind a proxy)
 
 GOOGLE_ID, GOOGLE_SECRET = os.getenv("GOOGLE_CLIENT_ID", ""), os.getenv("GOOGLE_CLIENT_SECRET", "")
@@ -85,8 +85,11 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
 async def protect(request: Request, call_next):
     if request.url.path == "/api/upload" and int(request.headers.get("content-length") or 0) > MAX_UPLOAD_MB * 2**20:
         return JSONResponse({"detail": f"File is larger than {MAX_UPLOAD_MB} MB"}, status_code=413)
+    if request.headers.get("x-forwarded-proto") == "http":  # set by the tunnel for plain-HTTP visitors
+        return RedirectResponse(str(request.url.replace(scheme="https")), status_code=308)
     response = await call_next(request)
-    response.headers.update({"Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff",
+    response.headers.update({"Strict-Transport-Security": "max-age=31536000",
+                             "Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff",
                              "Referrer-Policy": "same-origin", "X-Frame-Options": "DENY"})
     return response
 
