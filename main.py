@@ -1,8 +1,11 @@
 """Vital-ai: FastAPI serves the pages (Jinja templates), the JSON API and the static files."""
 import hashlib
+import itertools
 import logging
 import os
 import secrets
+import shutil
+import tempfile
 import threading
 import zipfile
 from contextlib import asynccontextmanager
@@ -45,6 +48,10 @@ oauth_hits = Throttle(30, 600)
 signups = Throttle(5, 3600)
 uploads = Throttle(3, 3600)
 importing, importing_lock = set(), threading.Lock()
+MAX_IMPORTS, MAX_QUEUED = 2, 3  # run 2 imports at once, let 3 more wait in line
+import_slots = threading.Semaphore(MAX_IMPORTS)
+jobs, job_seq = {}, itertools.count(1)  # user id -> import state (in memory: one process)
+BUSY = "Many people are uploading right now, try again in a minute."
 
 
 @asynccontextmanager
@@ -273,21 +280,11 @@ def claim_export(uid: int, digest: str):
                                  "sign in to it, choose \u201cDelete health data\u201d, then upload it here.")
 
 
-@app.post("/api/upload")
-def upload(file: UploadFile = File(...), user: dict = Depends(current_user)):
-    """Import an Apple Health export zip, streaming export.xml straight out of the archive."""
-    uid = user["id"]
-    if not (file.filename or "").lower().endswith(".zip"):
-        raise HTTPException(400, "Please upload the .zip file Apple Health gave you")
-    if not uploads.hit(uid):
-        raise HTTPException(429, "You've uploaded a few times already. Try again in an hour.")
-    with importing_lock:
-        if uid in importing:
-            raise HTTPException(409, "An import is already running for your account")
-        importing.add(uid)
+def import_zip(path: str, uid: int) -> dict:
+    """Import export.xml from the zip, streaming it straight out of the archive."""
     claimed = False
     try:
-        with zipfile.ZipFile(file.file) as archive:
+        with zipfile.ZipFile(path) as archive:
             names = set(archive.namelist())
             name = next((n for n in ("apple_health_export/export.xml", "export.xml") if n in names), None)
             if name is None:
@@ -315,10 +312,64 @@ def upload(file: UploadFile = File(...), user: dict = Depends(current_user)):
     finally:
         if claimed:  # import failed: release the file so the user can retry
             execute("DELETE FROM export_hash WHERE sha256 = %s AND user_id = %s", (digest, uid))
-        with importing_lock:
-            importing.discard(uid)
     metrics.forget(uid)
     return {"entries": count, "coverage": metrics.coverage(uid)}
+
+
+def run_import_job(path: str, uid: int):
+    job = jobs[uid]
+    try:
+        with import_slots:  # waits here while 2 other imports are running
+            job["state"] = "running"
+            result = import_zip(path, uid)
+        job.update(result, state="done")
+    except HTTPException as err:
+        job.update(state="error", detail=err.detail)
+    except Exception:
+        log.exception("Import job crashed for user %s", uid)
+        job.update(state="error", detail="Import failed. Your previous data is unchanged.")
+    finally:
+        os.unlink(path)
+        with importing_lock:
+            importing.discard(uid)
+
+
+@app.post("/api/upload", status_code=202)
+def upload(file: UploadFile = File(...), user: dict = Depends(current_user)):
+    """Accept the zip and import it in the background; the page polls /api/upload/status."""
+    uid = user["id"]
+    if not (file.filename or "").lower().endswith(".zip"):
+        raise HTTPException(400, "Please upload the .zip file Apple Health gave you")
+    if not uploads.hit(uid):
+        raise HTTPException(429, "You've uploaded a few times already. Try again in an hour.")
+    with importing_lock:
+        if uid in importing:
+            raise HTTPException(409, "An import is already running for your account")
+        if sum(j["state"] in ("queued", "running") for j in jobs.values()) >= MAX_IMPORTS + MAX_QUEUED:
+            raise HTTPException(503, BUSY)
+        importing.add(uid)
+        jobs[uid] = {"state": "queued", "seq": next(job_seq)}
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
+            shutil.copyfileobj(file.file, tmp)
+    except Exception:
+        with importing_lock:
+            importing.discard(uid)
+            jobs.pop(uid, None)
+        raise
+    threading.Thread(target=run_import_job, args=(tmp.name, uid), daemon=True).start()
+    return {"state": "queued"}
+
+
+@app.get("/api/upload/status")
+def upload_status(user: dict = Depends(current_user)):
+    job = jobs.get(user["id"])
+    if not job:
+        return {"state": "idle"}
+    out = dict(job)
+    if job["state"] == "queued":
+        out["position"] = 1 + sum(j["state"] == "queued" and j["seq"] < job["seq"] for j in jobs.values())
+    return out
 
 
 # ---------------------------------------------------------------- data

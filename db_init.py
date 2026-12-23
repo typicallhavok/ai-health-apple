@@ -38,6 +38,9 @@ def init():
         cur = cnx.cursor()
         cur.execute(USAGE_TABLE)
         cur.execute(EXPORT_TABLE)
+        # Older schemas did the import work in per-row triggers; leaving them would double-insert.
+        cur.execute("DROP TRIGGER IF EXISTS after_insert_health_record")
+        cur.execute("DROP TRIGGER IF EXISTS after_insert_metadata")
         for ddl in USER_COLUMNS:
             try:
                 cur.execute(ddl)

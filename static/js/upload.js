@@ -43,21 +43,13 @@ function send(file) {
     if (e.loaded === e.total) { $('#status').textContent = 'Importing your data…'; bar.classList.add('busy'); }
   };
   xhr.onload = () => {
-    bar.classList.remove('busy');
     let data = {};
     try { data = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
     if (xhr.status === 401) { location.href = '/login'; return; }
-    if (xhr.status !== 200) {
-      error.textContent = data.detail || `Upload failed (${xhr.status}).`;
-      $('#progressWrap').hidden = true;
-      return;
-    }
-    $('#uploader').hidden = true;
-    $('#current').hidden = true;
-    $('#done').hidden = false;
-    $('#doneText').textContent = `Imported ${data.entries.toLocaleString()} entries. ${describe(data.coverage)}`;
+    if (xhr.status !== 202) { fail(data.detail || `Upload failed (${xhr.status}).`); return; }
+    waitForImport();
   };
-  xhr.onerror = () => { bar.classList.remove('busy'); $('#progressWrap').hidden = true; error.textContent = 'Network error. Please try again.'; };
+  xhr.onerror = () => fail('Network error. Please try again.');
   xhr.send(form);
 }
 
@@ -70,3 +62,29 @@ $('#deleteAccount').addEventListener('click', async () => {
   if (!confirm('Delete your account, health data and chats? This cannot be undone.')) return;
   try { await api('/api/user/delete', { method: 'DELETE' }); location.href = '/'; } catch (err) { toast(err.message); }
 });
+
+function fail(message) {
+  $('#progress').classList.remove('busy');
+  $('#progressWrap').hidden = true;
+  $('#error').textContent = message;
+}
+
+// The server imports in the background (2 at a time, a few more wait in line), so ask how it's going.
+async function waitForImport() {
+  $('#progress').classList.add('busy');
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    let job;
+    try { job = await api('/api/upload/status', { noRedirect: true }); } catch { continue; }
+    if (job.state === 'queued') $('#status').textContent = `Waiting in line, you're number ${job.position}…`;
+    else if (job.state === 'running') $('#status').textContent = 'Importing your data…';
+    else if (job.state === 'done') {
+      $('#progress').classList.remove('busy');
+      $('#uploader').hidden = true;
+      $('#current').hidden = true;
+      $('#done').hidden = false;
+      $('#doneText').textContent = `Imported ${job.entries.toLocaleString()} entries. ${describe(job.coverage)}`;
+      return;
+    } else { fail(job.detail || 'The import was interrupted. Please try again.'); return; }
+  }
+}

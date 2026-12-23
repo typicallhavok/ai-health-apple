@@ -152,9 +152,8 @@ def stream_import(source, db_cfg, user_id, batch_size=2000):
     cnx = mysql.connector.connect(**db_cfg)
     try:
         cur = cnx.cursor()
-        # Older schemas did this work in per-row triggers; leaving them would double-insert.
-        cur.execute("DROP TRIGGER IF EXISTS after_insert_health_record")
-        cur.execute("DROP TRIGGER IF EXISTS after_insert_metadata")
+        # No gap locks: two users replacing their data at once must not deadlock each other.
+        cur.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
         # An Apple Health export is a full snapshot, so it replaces what was there.
         delete_health_data(cur, user_id)
         count = load(source, cur, user_id, batch_size)
